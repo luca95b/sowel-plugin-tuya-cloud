@@ -1,0 +1,37 @@
+{
+  "id": "tuya_cloud",
+  "type": "integration",
+  "name": "Tuya (cloud)",
+  "version": "0.1.0",
+  "description": "Tuya and Smart Life devices through the Tuya cloud: plugs and thermostats",
+  "icon": "Plug",
+  "repo": "luca95b/sowel-plugin-tuya-cloud",
+  "author": "luca95b",
+  "sowelVersion": ">=1.102.1",
+  "settings": [
+    { "key": "session", "label": "Session code", "type": "password", "required": true }
+  ],
+  "connection": {
+    "name": { "en": "Tuya / Smart Life", "fr": "Tuya / Smart Life" },
+    "examples": { "en": "Plugs and thermostats", "fr": "Prises et thermostats" },
+    "group": "devices",
+    "account": "Smart Life",
+    "keywords": ["tuya", "smart life", "plug", "prise", "thermostat"],
+    "kind": "account",
+    "guide": {
+      "how": {
+        "en": "Add it in the Smart Life or Tuya Smart app first. Then read the list again here.",
+        "fr": "Ajoutez-le d'abord dans l'application Smart Life ou Tuya Smart. Relisez ensuite la liste ici."
+      }
+    },
+    "settings": {
+      "session": {
+        "label": { "en": "Session code", "fr": "Code de session" },
+        "help": {
+          "en": "Printed by the plugin's login command, see its README.",
+          "fr": "Affiché par la commande de connexion du plugin, voir son README."
+        }
+      }
+    }
+  }
+}

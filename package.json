@@ -1,0 +1,23 @@
+{
+  "name": "sowel-plugin-tuya-cloud",
+  "version": "0.1.0",
+  "description": "Sowel plugin: Tuya / Smart Life devices through the Tuya cloud",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "login": "npm run --silent build && node dist/login.js"
+  },
+  "dependencies": {
+    "mqtt": "^5.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/qrcode": "^1.5.5",
+    "qrcode": "^1.5.4",
+    "typescript": "^5.5.0",
+    "vitest": "^2.1.9"
+  },
+  "license": "AGPL-3.0"
+}
