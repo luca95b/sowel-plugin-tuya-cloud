@@ -350,8 +350,9 @@ class TuyaCloudPlugin {
 
   private onLive(id: string, known: Known, items: Record<string, unknown>[]): void {
     const { energy, ...data } = known.map.decodeLive(items);
+    const repeated = known.plug.repeatsEnergy(data, energy);
     this.onReport(id, known, known.plug.live(data));
-    if (typeof energy !== "number") return;
+    if (typeof energy !== "number" || repeated) return;
     const sent = Math.max(0, ...items.map((item) => Number(item.t) || 0));
     const start = known.plug.energyWindow(sent > 0 && sent <= Date.now() ? sent : Date.now());
     if (start !== null) this.publish(known, { energy }, start);
@@ -376,7 +377,8 @@ class TuyaCloudPlugin {
       // Sowel marks a device online when it receives data: none for one that is offline.
       if (device.online) {
         // The last energy increment is there too, already counted.
-        const { energy: _counted, ...data } = known.map.decode(device.status);
+        const { energy, ...data } = known.map.decode(device.status);
+        known.plug.counted(energy);
         this.onReport(device.id, known, known.plug.reread(data));
       }
       this.setOnline(known, device.online);

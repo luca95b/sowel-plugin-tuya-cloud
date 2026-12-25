@@ -2,6 +2,8 @@
 
 /** The longest window one energy increment is spread back over: the plugs report every 30 minutes. */
 const ENERGY_WINDOW_MS = 30 * 60_000;
+/** The data points of one full report arrive together, the switch first. */
+const FULL_REPORT_MS = 5_000;
 
 type Data = Record<string, unknown>;
 
@@ -9,6 +11,8 @@ export class PlugReadings {
   private readonly last = new Map<string, unknown>();
   private on: boolean | null = null;
   private energyAt = 0;
+  private lastEnergy: unknown;
+  private restatedAt = 0;
 
   /** `switchKey`: the plug's only switch, null when none or several (which one draws is unknown). */
   constructor(
@@ -36,6 +40,25 @@ export class PlugReadings {
     return Object.fromEntries(
       Object.entries(out).map(([k, v]) => [k, v === 0 && (k === "power" || k === "current") ? null : v]),
     );
+  }
+
+  /** The last increment the cloud holds, already counted. */
+  counted(energy: unknown): void {
+    if (energy !== undefined) this.lastEnergy = energy;
+  }
+
+  /**
+   * A plug asked over the local network reports everything again, its last increment included. Such a
+   * full report restates the switch; a new increment comes alone, even when it has the same value.
+   * To be called before `live`. shortcut: not seen on a plug with several switches.
+   */
+  repeatsEnergy(data: Data, energy: unknown): boolean {
+    if (this.switchKey !== null && this.on !== null && data[this.switchKey] === this.on) {
+      this.restatedAt = Date.now();
+    }
+    const repeated = energy === this.lastEnergy && Date.now() - this.restatedAt < FULL_REPORT_MS;
+    this.counted(energy);
+    return repeated;
   }
 
   /**

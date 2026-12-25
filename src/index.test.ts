@@ -232,6 +232,24 @@ describe("Tuya cloud plugin", () => {
       expect(calls().at(-1)).toEqual([{ energy: 40 }, Math.floor(at / 1000)]);
     });
 
+    it("does not count an increment again when the plug reports everything", async () => {
+      await beginPlug();
+      const energies = () => calls().filter(([data]) => "energy" in (data as object)).length;
+      const full = (energy: number) =>
+        t.live({ protocol: 4, data: { devId: "dev1", status: [{ code: "switch_1", value: true }, { code: "add_ele", value: energy }] } });
+      full(50); // the one the cloud held at start
+      expect(energies()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      report("add_ele", 50); // a new one, of the same value
+      expect(energies()).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      report("switch_1", true); // the same full report, in two messages
+      report("add_ele", 50);
+      expect(energies()).toBe(1);
+      full(60);
+      expect(energies()).toBe(2);
+    });
+
     it("does not add up a counter that holds a total", async () => {
       await beginPlug("minux");
       expect(t.deviceManager.upsertFromDiscovery.mock.lastCall![2].data.at(-1)).toMatchObject({ key: "add_ele", category: "generic" });
