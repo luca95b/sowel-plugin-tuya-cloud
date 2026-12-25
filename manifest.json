@@ -9,7 +9,10 @@
   "author": "luca95b",
   "sowelVersion": ">=1.102.1",
   "settings": [
-    { "key": "session", "label": "Session code", "type": "password", "required": true }
+    { "key": "session", "label": "Session code", "type": "password", "required": false },
+    { "key": "access_id", "label": "Access ID", "type": "text", "required": false },
+    { "key": "access_secret", "label": "Access Secret", "type": "password", "required": false },
+    { "key": "region", "label": "Data center", "type": "text", "required": false, "defaultValue": "eu" }
   ],
   "connection": {
     "name": { "en": "Tuya / Smart Life", "fr": "Tuya / Smart Life" },
@@ -28,9 +31,31 @@
       "session": {
         "label": { "en": "Session code", "fr": "Code de session" },
         "help": {
-          "en": "Printed by the plugin's login command, see its README.",
-          "fr": "Affiché par la commande de connexion du plugin, voir son README."
+          "en": "To sign in with the QR code. Printed by the plugin's login command, see its README.",
+          "fr": "Pour la connexion par QR code. Affiché par la commande de connexion du plugin, voir son README."
         }
+      },
+      "access_id": {
+        "label": { "en": "Access ID", "fr": "Access ID" },
+        "help": {
+          "en": "To sign in with your own Tuya developer project instead, see the README. Slower: changes made in the app show within three minutes, and energy is not counted.",
+          "fr": "Pour utiliser plutôt votre propre projet développeur Tuya, voir le README. Plus lent : les changements faits dans l'application arrivent en trois minutes au plus, et l'énergie n'est pas comptée."
+        }
+      },
+      "access_secret": {
+        "label": { "en": "Access Secret", "fr": "Access Secret" },
+        "help": {
+          "en": "Next to the Access ID, in the project's overview.",
+          "fr": "À côté de l'Access ID, dans la vue d'ensemble du projet."
+        }
+      },
+      "region": {
+        "label": { "en": "Data center", "fr": "Centre de données" },
+        "help": {
+          "en": "Of the developer project: eu, eu-w, us, us-e, in, sg or cn.",
+          "fr": "Celui du projet développeur : eu, eu-w, us, us-e, in, sg ou cn."
+        },
+        "pattern": "eu|eu-w|us|us-e|in|sg|cn"
       }
     }
   }

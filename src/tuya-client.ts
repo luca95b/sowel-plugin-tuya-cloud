@@ -9,7 +9,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 const CLIENT_ID = "HA_3y9q4ak7g4ephrvke";
 const SCHEMA = "haauthorize";
 const LOGIN = "https://apigw.iotbing.com/v1.0/m/life/home-assistant/qrcode/tokens";
-const REQUEST_TIMEOUT_MS = 20_000;
+export const REQUEST_TIMEOUT_MS = 20_000;
 const EXPIRY_MARGIN_MS = 60_000;
 
 /** What a login gives, kept whole in one setting. */
@@ -69,17 +69,50 @@ export interface DpRelation {
   supportLocal: boolean;
 }
 
-export interface MqttConfig {
+interface MqttAccess {
   url: string;
   clientId: string;
   username: string;
   password: string;
   /** Seconds. */
   expireTime: number;
+}
+
+interface MqttConfig extends MqttAccess {
   topic: { ownerId: { sub: string }; devId: { sub: string } };
 }
 
-interface Reply {
+export interface LiveMessage {
+  protocol?: number;
+  data?: {
+    devId?: string;
+    status?: Record<string, unknown>[];
+    bizCode?: string;
+    bizData?: { devId?: string };
+  };
+}
+
+export interface LiveConfig extends MqttAccess {
+  topics: string[];
+}
+
+/** What the plugin needs from Tuya, whichever way the user signs in. */
+export interface Cloud {
+  getDevices(): Promise<TuyaDevice[]>;
+  getSpecifications(id: string): Promise<{ functions: Spec[]; status: Spec[] }>;
+  /** Null when the device reports by status code; else its numbered data points. */
+  getDpRelations(id: string): Promise<DpRelation[] | null>;
+  /** `sum`: each value of the code is an increment, not a total. */
+  getReportTypes(id: string): Promise<{ dp_code: string; report_type: string }[]>;
+  /**
+   * Absent when Tuya sends no live message: the devices are then read often, and after each order.
+   * `byNumber`: per device id, whether its messages are numbered data points.
+   */
+  getLiveConfig?(byNumber: Map<string, boolean>): Promise<LiveConfig>;
+  sendCommand(id: string, command: Status): Promise<void>;
+}
+
+export interface Reply {
   success?: boolean;
   code?: string | number;
   msg?: string;
@@ -108,7 +141,7 @@ export function requestKeys(requestId: string, refreshToken: string): { hashKey:
   return { hashKey, secret: hmac(requestId, hashKey).slice(0, 16) };
 }
 
-async function readReply(res: Response): Promise<Reply> {
+export async function readReply(res: Response): Promise<Reply> {
   if (!res.ok) throw new Error(`Tuya answered HTTP ${res.status}`);
   return (await res.json()) as Reply;
 }
@@ -149,7 +182,8 @@ export async function loginResult(
   };
 }
 
-export class TuyaClient {
+export class TuyaClient implements Cloud {
+  private homes: string[] = [];
   private refreshing: Promise<void> | null = null;
 
   constructor(
@@ -158,13 +192,16 @@ export class TuyaClient {
     private readonly fetchFn: typeof fetch = fetch,
   ) {}
 
-  async getHomes(): Promise<string[]> {
+  async getDevices(): Promise<TuyaDevice[]> {
     const homes = (await this.call("GET", "/v1.0/m/life/users/homes")) as { ownerId: unknown }[];
-    return homes.map((home) => String(home.ownerId));
-  }
-
-  async getDevices(homeId: string): Promise<TuyaDevice[]> {
-    return (await this.call("GET", "/v1.0/m/life/ha/home/devices", { query: { homeId } })) as TuyaDevice[];
+    this.homes = homes.map((home) => String(home.ownerId));
+    const devices: TuyaDevice[] = [];
+    for (const homeId of this.homes) {
+      devices.push(
+        ...((await this.call("GET", "/v1.0/m/life/ha/home/devices", { query: { homeId } })) as TuyaDevice[]),
+      );
+    }
+    return devices;
   }
 
   async getSpecifications(id: string): Promise<{ functions: Spec[]; status: Spec[] }> {
@@ -174,7 +211,6 @@ export class TuyaClient {
     };
   }
 
-  /** Null when the device reports by status code; else its numbered data points. */
   async getDpRelations(id: string): Promise<DpRelation[] | null> {
     const { dpStatusRelationDTOS: relations } = (await this.call(
       "GET",
@@ -185,7 +221,6 @@ export class TuyaClient {
     return String(custom).toLowerCase() === "true" ? null : relations;
   }
 
-  /** `sum`: each value of the code is an increment, not a total. */
   async getReportTypes(id: string): Promise<{ dp_code: string; report_type: string }[]> {
     return ((await this.call("GET", `/v1.0/m/life/ha/${id}/dp-report-types`)) ?? []) as {
       dp_code: string;
@@ -193,10 +228,15 @@ export class TuyaClient {
     }[];
   }
 
-  async getMqttConfig(): Promise<MqttConfig> {
-    return (await this.call("POST", "/v1.0/m/life/ha/access/config", {
+  async getLiveConfig(byNumber: Map<string, boolean>): Promise<LiveConfig> {
+    const { topic, ...access } = (await this.call("POST", "/v1.0/m/life/ha/access/config", {
       body: { linkId: `sowel.${randomUUID()}` },
     })) as MqttConfig;
+    const topics = [
+      ...this.homes.map((home) => topic.ownerId.sub.replace("{ownerId}", home)),
+      ...[...byNumber].map(([id, numbered]) => topic.devId.sub.replace("{devId}", id) + (numbered ? "/pen" : "/sta")),
+    ];
+    return { ...access, topics };
   }
 
   async sendCommand(id: string, command: Status): Promise<void> {

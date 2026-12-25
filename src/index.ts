@@ -1,13 +1,24 @@
 /**
- * Sowel plugin: Tuya / Smart Life devices through the Tuya cloud, the way Home Assistant does it.
+ * Sowel plugin: Tuya / Smart Life devices through the Tuya cloud. Two ways to sign in: a QR code, the way
+ * Home Assistant does it, or the user's own Tuya developer project.
  *
- * All devices are read at start, at each reconnection and every ten minutes; changes come over MQTT.
+ * QR code: all devices are read at start, at each reconnection and every ten minutes; changes come over MQTT.
+ * Developer project: all devices are read every three minutes and after each order.
  */
 
 import { connect, type IClientOptions, type MqttClient } from "mqtt";
 import { DeviceMap, stepFrom, type DiscoveredData, type DiscoveredOrder } from "./mapping.js";
 import type { PlugReadings } from "./plug.js";
-import { TuyaClient, decodeSession, encodeSession, type MqttConfig, type TuyaDevice } from "./tuya-client.js";
+import { DeveloperClient, hostOf } from "./developer-client.js";
+import {
+  TuyaClient,
+  decodeSession,
+  encodeSession,
+  type Cloud,
+  type LiveConfig,
+  type LiveMessage,
+  type TuyaDevice,
+} from "./tuya-client.js";
 
 interface Logger {
   info(obj: Record<string, unknown>, msg: string): void;
@@ -50,11 +61,16 @@ interface IntegrationSettingDef {
   label: string;
   type: "text" | "password" | "number" | "boolean";
   required: boolean;
+  defaultValue?: string;
 }
 
 const INTEGRATION_ID = "tuya_cloud";
 const PREFIX = `integration.${INTEGRATION_ID}.`;
 const RESYNC_EVERY_MS = 10 * 60_000;
+/** Tuya's free trial allows about 26,000 requests a month: this takes 15,000. */
+const POLL_EVERY_MS = 3 * 60_000;
+/** Sowel waits 30 s for an order's confirmation; the second read is for a device slow to settle. */
+const READ_AFTER_ORDER_MS = [1_000, 9_000];
 const RETRY_MIN_MS = 5_000;
 const RETRY_MAX_MS = 5 * 60_000;
 /** Failed connections in a row before the devices are shown offline (about 35 s). */
@@ -62,9 +78,12 @@ const OFFLINE_AFTER = 3;
 /** A device may echo an order before it settles on the value it really applies. */
 const SETTLE_MS = 10_000;
 
-/** Mirrored in manifest.json. */
+/** Mirrored in manifest.json. Either the session code, or the Access ID and Secret, which win. */
 const SETTINGS: IntegrationSettingDef[] = [
-  { key: "session", label: "Session code", type: "password", required: true },
+  { key: "session", label: "Session code", type: "password", required: false },
+  { key: "access_id", label: "Access ID", type: "text", required: false },
+  { key: "access_secret", label: "Access Secret", type: "password", required: false },
+  { key: "region", label: "Data center", type: "text", required: false, defaultValue: "eu" },
 ];
 
 interface Known {
@@ -101,11 +120,12 @@ class TuyaCloudPlugin {
   readonly icon = "Plug";
 
   private readonly devices = new Map<string, Known>();
-  private homes: string[] = [];
-  private client: TuyaClient | null = null;
+  private client: Cloud | null = null;
   private stopper: AbortController | null = null;
   private status: IntegrationStatus = "disconnected";
   private detail: string | null = null;
+  private hint = "";
+  private rereads: NodeJS.Timeout[] = [];
 
   constructor(
     private readonly deps: PluginDeps,
@@ -122,7 +142,7 @@ class TuyaCloudPlugin {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.get("session"));
+    return Boolean(this.get("session")) || this.hasProject();
   }
 
   getSettingsSchema(): IntegrationSettingDef[] {
@@ -132,14 +152,39 @@ class TuyaCloudPlugin {
   async start(): Promise<void> {
     if (this.stopper) await this.stop();
     if (!this.isConfigured()) return;
+    const stopper = new AbortController();
+    const client = this.hasProject() ? this.projectClient() : this.sessionClient(stopper);
+    if (!client) return;
+    this.stopper = stopper;
+    this.client = client;
+    void this.run(client, stopper.signal);
+    this.deps.logger.info({}, "Tuya cloud plugin started");
+  }
+
+  private hasProject(): boolean {
+    return Boolean(this.get("access_id")?.trim() && this.get("access_secret")?.trim());
+  }
+
+  private projectClient(): Cloud | null {
+    const host = hostOf(this.get("region") || "eu");
+    if (!host) {
+      this.setStatus("error", "Unknown data center: eu, eu-w, us, us-e, in, sg or cn");
+      return null;
+    }
+    this.hint = "check the Tuya developer project: its trial, services and data center";
+    const accessId = this.get("access_id")?.trim() ?? "";
+    const accessSecret = this.get("access_secret")?.trim() ?? "";
+    return new DeveloperClient({ accessId, accessSecret, host }, this.fetchFn);
+  }
+
+  private sessionClient(stopper: AbortController): Cloud | null {
     const session = decodeSession(this.get("session") ?? "");
     if (!session) {
       this.setStatus("error", "The session code is not valid. Run the login command again");
-      return;
+      return null;
     }
-    const stopper = new AbortController();
-    this.stopper = stopper;
-    this.client = new TuyaClient(
+    this.hint = "run the login command again";
+    return new TuyaClient(
       session,
       // A client replaced meanwhile must not overwrite a newer session.
       (next) => {
@@ -147,12 +192,11 @@ class TuyaCloudPlugin {
       },
       this.fetchFn,
     );
-    void this.run(this.client, stopper.signal);
-    this.deps.logger.info({}, "Tuya cloud plugin started");
   }
 
   async stop(): Promise<void> {
     this.stopper?.abort();
+    this.rereads.forEach((timer) => clearTimeout(timer));
     this.stopper = null;
     this.client = null;
     for (const known of this.devices.values()) known.settling.forEach((timer) => clearTimeout(timer));
@@ -172,9 +216,19 @@ class TuyaCloudPlugin {
     if (!known.online) throw new Error(`Tuya device ${known.sourceId} is offline`);
     const command = known.map.encode(orderKey, value);
     await this.client.sendCommand(id, command);
+    if (!this.client.getLiveConfig) this.rereadSoon();
     if (known.map.isSetpoint(orderKey)) {
       this.watchSetpoint(id, known, orderKey, known.map.decode([command])[orderKey]);
     }
+  }
+
+  private rereadSoon(): void {
+    this.rereads.forEach((timer) => clearTimeout(timer));
+    this.rereads = READ_AFTER_ORDER_MS.map((delay) =>
+      setTimeout(() => {
+        this.refresh().catch((err: unknown) => this.deps.logger.warn({ err }, "Could not read the Tuya devices"));
+      }, delay),
+    );
   }
 
   /** Compares what a setpoint settles on with what was sent, to learn the device's real step. */
@@ -203,23 +257,32 @@ class TuyaCloudPlugin {
     }
   }
 
-  private async run(client: TuyaClient, signal: AbortSignal): Promise<void> {
+  private async run(client: Cloud, signal: AbortSignal): Promise<void> {
     let failures = 0;
+    const onReady = (): void => {
+      failures = 0;
+      this.setStatus("connected", this.devices.size === 0 ? "No device in this Tuya account" : null);
+    };
     while (!signal.aborted) {
       try {
         await this.readAll(client, signal);
-        const config = await client.getMqttConfig();
+        if (!client.getLiveConfig) {
+          if (signal.aborted) return;
+          onReady();
+          await sleep(POLL_EVERY_MS, signal);
+          continue;
+        }
+        const config = await client.getLiveConfig(
+          new Map([...this.devices].map(([id, known]) => [id, known.map.reportsByNumber])),
+        );
         if (signal.aborted) return;
-        await this.listen(client, config, signal, () => {
-          failures = 0;
-          this.setStatus("connected", this.devices.size === 0 ? "No device in this Tuya account" : null);
-        });
+        await this.listen(client, config, signal, onReady);
       } catch (err) {
         if (signal.aborted) return;
         failures++;
         const reason = err instanceof Error ? err.message : String(err);
         this.deps.logger.warn({ err, failures }, "Tuya connection lost, retrying");
-        this.setStatus("disconnected", `${reason}. If it lasts, run the login command again`);
+        this.setStatus("disconnected", `${reason}. If it lasts, ${this.hint}`);
         if (failures >= OFFLINE_AFTER) this.setAllOffline();
         await sleep(Math.min(RETRY_MIN_MS * 2 ** (failures - 1), RETRY_MAX_MS), signal);
       }
@@ -228,8 +291,8 @@ class TuyaCloudPlugin {
 
   /** Resolves when the credentials are about to expire, rejects when the connection is lost. */
   private listen(
-    client: TuyaClient,
-    config: MqttConfig,
+    client: Cloud,
+    config: LiveConfig,
     signal: AbortSignal,
     onReady: () => void,
   ): Promise<void> {
@@ -262,14 +325,7 @@ class TuyaCloudPlugin {
       signal.addEventListener("abort", onAbort);
 
       mqtt.on("connect", () => {
-        const topics = [
-          ...this.homes.map((home) => config.topic.ownerId.sub.replace("{ownerId}", home)),
-          ...[...this.devices].map(
-            ([id, known]) =>
-              config.topic.devId.sub.replace("{devId}", id) + (known.map.reportsByNumber ? "/pen" : "/sta"),
-          ),
-        ];
-        mqtt.subscribe(topics, (err) => (err ? end(err) : onReady()));
+        mqtt.subscribe(config.topics, (err) => (err ? end(err) : onReady()));
       });
       mqtt.on("message", (_topic, payload) => this.onMessage(payload));
       mqtt.on("error", (err) => end(err));
@@ -279,15 +335,7 @@ class TuyaCloudPlugin {
 
   private onMessage(payload: Buffer): void {
     try {
-      const { protocol, data } = JSON.parse(payload.toString("utf8")) as {
-        protocol?: number;
-        data?: {
-          devId?: string;
-          status?: Record<string, unknown>[];
-          bizCode?: string;
-          bizData?: { devId?: string };
-        };
-      };
+      const { protocol, data } = JSON.parse(payload.toString("utf8")) as LiveMessage;
       if (protocol === 4) {
         const known = this.devices.get(data?.devId ?? "");
         if (known) this.onLive(data?.devId ?? "", known, data?.status ?? []);
@@ -318,25 +366,21 @@ class TuyaCloudPlugin {
     this.publish(known, data);
   }
 
-  private async readAll(client: TuyaClient, signal: AbortSignal): Promise<void> {
-    const homes = await client.getHomes();
+  private async readAll(client: Cloud, signal: AbortSignal): Promise<void> {
     const seen = new Set<string>();
-    for (const home of homes) {
-      for (const device of await client.getDevices(home)) {
-        const known = this.devices.get(device.id) ?? (await this.discover(client, device));
-        if (signal.aborted) return;
-        this.devices.set(device.id, known);
-        seen.add(device.id);
-        // Sowel marks a device online when it receives data: none for one that is offline.
-        if (device.online) {
-          // The last energy increment is there too, already counted.
-          const { energy: _counted, ...data } = known.map.decode(device.status);
-          this.onReport(device.id, known, known.plug.reread(data));
-        }
-        this.setOnline(known, device.online);
+    for (const device of await client.getDevices()) {
+      const known = this.devices.get(device.id) ?? (await this.discover(client, device));
+      if (signal.aborted) return;
+      this.devices.set(device.id, known);
+      seen.add(device.id);
+      // Sowel marks a device online when it receives data: none for one that is offline.
+      if (device.online) {
+        // The last energy increment is there too, already counted.
+        const { energy: _counted, ...data } = known.map.decode(device.status);
+        this.onReport(device.id, known, known.plug.reread(data));
       }
+      this.setOnline(known, device.online);
     }
-    this.homes = homes;
     for (const [id, known] of this.devices) {
       if (seen.has(id)) continue;
       this.setOnline(known, false);
@@ -344,7 +388,7 @@ class TuyaCloudPlugin {
     }
   }
 
-  private async discover(client: TuyaClient, device: TuyaDevice): Promise<Known> {
+  private async discover(client: Cloud, device: TuyaDevice): Promise<Known> {
     const specs = await client.getSpecifications(device.id);
     const relations = await client.getDpRelations(device.id);
     const types = await client.getReportTypes(device.id);

@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPlugin, type MqttConnect } from "./index.js";
+import { sign } from "./developer-client.js";
 import { DeviceMap, stepFrom } from "./mapping.js";
 import { decodeSession, decrypt, encodeSession, encrypt, requestKeys } from "./tuya-client.js";
 
@@ -313,5 +314,99 @@ describe("Tuya cloud plugin", () => {
   it("says when the session code is not valid", async () => {
     await begin({}, () => t.settings.set("integration.tuya_cloud.session", "nonsense"));
     expect(t.plugin.getStatus()).toBe("error");
+  });
+});
+
+describe("with the user's own developer project", () => {
+  const PROJECT = { access_id: "id", access_secret: "secret" };
+  let plugin: ReturnType<typeof createPlugin> | undefined;
+
+  const begin = async (over: Record<string, string> = PROJECT) => {
+    const seen = { urls: [] as string[], bodies: [] as unknown[], on: false, logins: 0, voided: false };
+    const settings = new Map(Object.entries(over).map(([k, v]) => [`integration.tuya_cloud.${k}`, v]));
+    const device = (id: string) => ({
+      id, name: id, category: "cz", online: true, status: [{ code: "switch_1", value: seen.on }],
+    });
+    const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      const body = String(init?.body ?? "");
+      const token = headers.get("access_token") ?? "";
+      const path = url.pathname + decodeURIComponent(url.search);
+      seen.urls.push(url.host + path);
+      const answer = (reply: object) => new Response(JSON.stringify(reply));
+      if (headers.get("sign") !== sign({ accessId: "id", accessSecret: "secret", host: "" }, token, headers.get("t")!, init!.method!, path, body))
+        return answer({ success: false, code: 1004, msg: "sign invalid" });
+      if (url.pathname === "/v1.0/token") {
+        seen.voided = false;
+        return answer({ success: true, result: { access_token: `tok${++seen.logins}`, expire_time: 7200 } });
+      }
+      if (seen.voided) return answer({ success: false, code: 1010, msg: "token invalid" });
+      if (body) seen.bodies.push(JSON.parse(body));
+      let result: unknown = true;
+      if (url.pathname.endsWith("/associated-users/devices"))
+        result = url.searchParams.has("last_row_key")
+          ? { devices: [device("dev2")], has_more: false }
+          : { devices: [device("dev1")], has_more: true, last_row_key: "a=/b" };
+      else if (url.pathname.endsWith("/specification")) result = PLUG;
+      return answer({ success: true, result });
+    }) as typeof fetch;
+    const connectFn = vi.fn();
+    const deviceManager = { upsertFromDiscovery: vi.fn(), updateDeviceData: vi.fn(), updateDeviceStatus: vi.fn() };
+    plugin = createPlugin(
+      { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }, eventBus: { emit: vi.fn() }, deviceManager, pluginDir: "/tmp",
+        settingsManager: { get: (k) => settings.get(k), set: (k, v) => void settings.set(k, v) } },
+      fetchFn, connectFn,
+    );
+    await plugin.start();
+    await vi.advanceTimersByTimeAsync(20);
+    return { seen, connectFn, deviceManager };
+  };
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(T0); });
+  afterEach(async () => { await plugin?.stop(); vi.useRealTimers(); });
+
+  it("signs as Tuya's own SDK does", () => {
+    const project = { accessId: "id", accessSecret: "secret", host: "" };
+    expect(sign(project, "tok", "1700000000000", "GET", "/v1.0/x?last_row_key=a=/b&size=50")).toBe(
+      "5EC40F56114B34A69EF64BB92F398C3DDDE4BDAE16342C15C5D72AB4FD2ED40F",
+    );
+  });
+
+  it("reads every page of devices, without a live connection", async () => {
+    const t = await begin();
+    expect(plugin!.getStatus()).toBe("connected");
+    expect(t.seen.urls[0]).toBe("openapi.tuyaeu.com/v1.0/token?grant_type=1");
+    expect(t.connectFn).not.toHaveBeenCalled();
+    expect(t.deviceManager.updateDeviceStatus.mock.calls.map(([, name]) => name)).toEqual(["dev1", "dev2"]);
+  });
+
+  it("sends an order, with a new token when the old one was voided", async () => {
+    const t = await begin();
+    t.seen.voided = true;
+    await plugin!.executeOrder({ sourceDeviceId: "dev1" }, "switch_1", true);
+    expect(t.seen.logins).toBe(2);
+    expect(t.seen.bodies.at(-1)).toEqual({ commands: [{ code: "switch_1", value: true }] });
+  });
+
+  it("confirms an order, and sees a change made elsewhere", async () => {
+    const t = await begin();
+    const last = () => t.deviceManager.updateDeviceData.mock.lastCall![2] as { switch_1: boolean };
+    await plugin!.executeOrder({ sourceDeviceId: "dev1" }, "switch_1", true);
+    t.seen.on = true;
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(last().switch_1).toBe(true);
+    t.seen.on = false;
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(last().switch_1).toBe(false);
+  });
+
+  it("wins over a session code, and says what to check when Tuya refuses it", async () => {
+    await begin({ session: encodeSession(session()), access_id: "id", access_secret: "wrong" });
+    expect(plugin!.getStatusDetail()).toMatch(/sign invalid.*developer project/);
+  });
+
+  it("refuses an unknown data center", async () => {
+    await begin({ ...PROJECT, region: "mars" });
+    expect(plugin!.getStatus()).toBe("error");
   });
 });
