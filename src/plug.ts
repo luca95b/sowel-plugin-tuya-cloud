@@ -24,12 +24,17 @@ export class PlugReadings {
   /**
    * A full read of the cloud repeats the last measurements whatever their age: published again,
    * Sowel would take them for new ones. Only one missed by the live messages is let through.
+   * A zero while the plug is on is most likely the one it had when it was off: unknown.
    */
   reread(data: Data): Data {
-    return this.live(
+    const out = this.live(
       Object.fromEntries(
         Object.entries(data).filter(([k, v]) => !this.measures.has(k) || this.last.get(k) !== v),
       ),
+    );
+    if (!this.on) return out;
+    return Object.fromEntries(
+      Object.entries(out).map(([k, v]) => [k, v === 0 && (k === "power" || k === "current") ? null : v]),
     );
   }
 

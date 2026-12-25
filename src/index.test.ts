@@ -246,6 +246,17 @@ describe("Tuya cloud plugin", () => {
       expect(calls().at(-1)).toEqual([{ switch_1: true, power: 20 }]);
     });
 
+    it("does not take the zero of a plug that was off for its power now that it is on", async () => {
+      await beginPlug();
+      await t.plugin.stop();
+      t.state.device.status[1].value = 0 as never;
+      await t.plugin.start();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(calls().at(-1)).toEqual([{ switch_1: true, power: null }]);
+      report("cur_power", 0);
+      expect(calls().at(-1)).toEqual([{ power: 0 }]);
+    });
+
     it("draws nothing when off, and an unknown power when back on", async () => {
       await beginPlug();
       report("switch_1", false);
